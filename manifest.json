@@ -1,7 +1,7 @@
 {
   "id": "plex-playlist-sync",
   "name": "Plex Playlist Sync",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "api": 1,
   "description": "Sends Aurral playlists and flows to a Plex server that sees your music under a different path, such as Plex on Windows with Aurral in Docker.",
   "repository": "https://github.com/Citr0sCo/aurral-plex-playlist-sync",

@@ -316,7 +316,7 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
   // Aurral keeps each playlist's cover next to its own M3U, with the same name: <name>.webp, .jpg or .png.
   const artworkBase = playlist.file
     ? toPosix(playlist.file).replace(/\.m3u8?$/i, "")
-    : path.posix.join(toPosix(libraryFolder ?? ""), "_playlists", fileBase);
+    : defaultArtworkBase(libraryFolder, displayTitle);
 
   const id = String(playlist.id);
   const prev = state.playlists[id];
@@ -478,6 +478,16 @@ async function uploadOne(c, sectionKey, entry) {
   return { done: mine.leafCount >= entry.expected, matched: mine.leafCount };
 }
 
+/** Where Aurral keeps a playlist's cover when the event did not say: <Library folder>/_playlists/<M3U name>. */
+function defaultArtworkBase(libraryFolder, title) {
+  return libraryFolder && title ? path.posix.join(toPosix(libraryFolder), "_playlists", String(title)) : null;
+}
+
+/** Playlists synced before 1.2.0 have no artwork path stored; derive it from the Library folder. */
+function ensureArtworkBase(entry, libraryFolder) {
+  entry.artworkBase ??= defaultArtworkBase(libraryFolder, entry.title);
+}
+
 const ARTWORK_TYPES = { ".webp": "image/webp", ".jpg": "image/jpeg", ".png": "image/png" };
 
 /** Uploads Aurral's cover for a playlist as its Plex poster, when it is new or has changed. */
@@ -508,7 +518,7 @@ async function syncArtwork(c, entry) {
 }
 
 /** Checks every synced playlist for new or changed artwork; Aurral may draw a cover after the tracks land. */
-async function syncAllArtwork({ settings, dataFolder }) {
+async function syncAllArtwork({ settings, dataFolder, libraryFolder }) {
   const c = config(settings);
   if (c.skipArtwork) return;
   requireConfig(c);
@@ -516,6 +526,7 @@ async function syncAllArtwork({ settings, dataFolder }) {
   let changed = false;
   for (const entry of Object.values(state.playlists)) {
     if (entry.pending || !entry.ratingKey) continue;
+    ensureArtworkBase(entry, libraryFolder);
     try {
       changed = (await syncArtwork(c, entry)) || changed;
     } catch (err) {
@@ -527,7 +538,7 @@ async function syncAllArtwork({ settings, dataFolder }) {
 }
 
 /** Sends pending playlists to Plex. With onlyId, sends that one whether pending or not. */
-async function syncPending({ settings, dataFolder }, { onlyId = null } = {}) {
+async function syncPending({ settings, dataFolder, libraryFolder }, { onlyId = null } = {}) {
   const c = config(settings);
   requireConfig(c);
   const state = await loadState(dataFolder);
@@ -549,6 +560,7 @@ async function syncPending({ settings, dataFolder }, { onlyId = null } = {}) {
       const { done, matched, empty } = await uploadOne(c, section.key, entry);
       entry.attempts += 1;
       try {
+        ensureArtworkBase(entry, libraryFolder);
         await syncArtwork(c, entry);
       } catch (err) {
         console.warn(LOG, `"${entry.title}": artwork not uploaded: ${err.message}`);

@@ -321,6 +321,29 @@ await check("artwork from Aurral's _playlists folder becomes the Plex poster, an
   assert.equal(plex.posters.length, 2);
 });
 
+await check("playlists synced before artwork support get their cover from the Library folder", async () => {
+  plex.playlists.clear();
+  plex.posters = [];
+  plex.playlists.set("300", { key: "300", guid: "x", title: "Cocoteo FM _ GTA VI", items: 1 });
+  const lists = path.join(libraryFolder, "_playlists");
+  mkdirSync(lists, { recursive: true });
+  writeFileSync(path.join(lists, "Cocoteo FM _ GTA VI.webp"), "gta-cover");
+  // State as 1.1.0 saved it: synced, no artwork path.
+  const df = dataFolder();
+  mkdirSync(df, { recursive: true });
+  writeFileSync(
+    path.join(df, "state.json"),
+    JSON.stringify({
+      removals: [],
+      playlists: {
+        12: { id: "12", kind: "playlist", title: "Cocoteo FM _ GTA VI", ratingKey: "300", pending: false, attempts: 1, rev: 1 },
+      },
+    }),
+  );
+  await plugin.scheduled({ settings, libraryFolder, dataFolder: df });
+  assert.deepEqual(plex.posters.at(-1), { key: "300", type: "image/webp", bytes: "gta-cover" });
+});
+
 await check("an empty flow keeps last round's Plex playlist; Send to Plex now explains why nothing is sent", async () => {
   plex.mode = "inplace";
   plex.naming = "file";
