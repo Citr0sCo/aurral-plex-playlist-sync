@@ -12,10 +12,12 @@ import path from "node:path";
 const plugin = (await import("../index.js")).default;
 const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
 
-// ---- fake storage: <root>/Aurral is the Library folder, root = /data = D:\Library
+// ---- fake storage: root is /music in Aurral and D:\Library\Music in Plex; <root>/Aurral is the Library folder.
+// <outside> stands for /data, which Plex cannot see.
 const root = mkdtempSync(path.join(os.tmpdir(), "plex-sync-"));
 const posixRoot = root.replace(/\\/g, "/");
 const libraryFolder = path.join(root, "Aurral");
+const outside = mkdtempSync(path.join(os.tmpdir(), "plex-sync-data-"));
 function track(rel, title, artist) {
   const file = path.join(libraryFolder, ...rel.split("/"));
   mkdirSync(path.dirname(file), { recursive: true });
@@ -29,7 +31,7 @@ const gone = { path: path.join(libraryFolder, "Flow", "gone.flac"), title: "Gone
 
 // ---- fake Plex
 const plex = { mode: "inplace", naming: "file", playlists: new Map(), nextKey: 100, scans: [], uploads: [], token: "secret" };
-const fromPlex = (p) => path.join(root, ...p.replace(/^D:\\Library\\?/i, "").split("\\"));
+const fromPlex = (p) => path.join(root, ...p.replace(/^D:\\Library\\Music\\?/i, "").split("\\"));
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
   const send = (code, body) => {
@@ -43,7 +45,8 @@ const server = http.createServer((req, res) => {
       MediaContainer: {
         Directory: [
           { key: "1", type: "movie", title: "Movies", Location: [{ path: "D:\\Movies" }] },
-          { key: "3", type: "artist", title: "Music", Location: [{ path: "d:\\library\\Music" }, { path: "D:\\Library\\Aurral\\" }] },
+          { key: "3", type: "artist", title: "Music", Location: [{ path: "d:\\library\\Music\\" }] },
+          { key: "4", type: "artist", title: "Old", Location: [{ path: "/music" }] },
         ],
       },
     });
@@ -90,7 +93,7 @@ const settings = {
   plexUrl: `http://127.0.0.1:${server.address().port}/`,
   plexToken: "secret",
   aurralPrefix: posixRoot,
-  plexPrefix: "D:\\Library",
+  plexPrefix: "D:\\Library\\Music",
 };
 let n = 0;
 const dataFolder = () => path.join(root, "plugin-data", String(n++));
@@ -114,13 +117,21 @@ await check("manifest lists every handler index.js exports", () => {
 
 await check("test finds the music library by folder", async () => {
   const { message } = await plugin.test({ settings, libraryFolder });
-  assert.match(message, /Test PMS/);
-  assert.match(message, /D:\\Library\\Aurral in Plex library "Music" \(ID 3\)/);
+  assert.match(message, /Test PMS, music library "Music" \(ID 3\)/);
+  assert.match(message, /Plex sees as D:\\Library\\Music\\_plex\./);
+  assert.doesNotMatch(message, /Note/);
+});
+
+await check("playlists go under the Aurral prefix even when the Library folder is elsewhere", async () => {
+  const { message } = await plugin.test({ settings, libraryFolder: "/data" });
+  assert.match(message, /Note: Aurral's Library folder \/data is outside/);
+  const abs = await plugin.test({ settings: { ...settings, playlistFolder: `${posixRoot}/Lists/Plex` }, libraryFolder });
+  assert.match(abs.message, /D:\\Library\\Music\\Lists\\Plex\./);
+  await assert.rejects(plugin.test({ settings: { ...settings, playlistFolder: "/data/_plex" }, libraryFolder }), /not under/);
 });
 
 await check("test rejects a bad token, a wrong prefix and a non-music library", async () => {
   await assert.rejects(plugin.test({ settings: { ...settings, plexToken: "nope" }, libraryFolder }), /401/);
-  await assert.rejects(plugin.test({ settings: { ...settings, aurralPrefix: "/data" }, libraryFolder }), /not under/);
   await assert.rejects(plugin.test({ settings: { ...settings, plexPrefix: "E:\\Other" }, libraryFolder }), /No Plex music library/);
   await assert.rejects(plugin.test({ settings: { ...settings, sectionId: "1" }, libraryFolder }), /not a music library/);
   await assert.rejects(plugin.test({ settings: { ...settings, plexToken: "" }, libraryFolder }), /Plex token/);
@@ -137,19 +148,19 @@ for (const [mode, naming] of [["inplace", "file"], ["duplicate", "file"], ["inpl
     const playlist = { id: 42, name: "Wieczór", kind: "flow", file: null, tracks: [t1, t2, gone] };
 
     await plugin.events["playlist.changed"]({ ...base, event: "playlist.changed", playlist, title: "Wieczór" });
-    const m3uFile = path.join(libraryFolder, "_plex", "Wieczór.m3u");
+    const m3uFile = path.join(root, "_plex", "Wieczór.m3u");
     const m3u = readFileSync(m3uFile, "utf8");
     assert.ok(m3u.startsWith("#EXTM3U\r\n"), "CRLF and header");
-    assert.ok(m3u.includes("\r\nD:\\Library\\Aurral\\Kult\\Spokojnie\\01 Arahja.flac\r\n"));
-    assert.ok(m3u.includes("\r\nD:\\Library\\Aurral\\Żółć\\Łąka\\02 Źdźbło.flac\r\n"), "UTF-8 path");
+    assert.ok(m3u.includes("\r\nD:\\Library\\Music\\Aurral\\Kult\\Spokojnie\\01 Arahja.flac\r\n"));
+    assert.ok(m3u.includes("\r\nD:\\Library\\Music\\Aurral\\Żółć\\Łąka\\02 Źdźbło.flac\r\n"), "UTF-8 path");
     assert.ok(m3u.includes("#EXTINF:201,Kult - Arahja"));
     assert.ok(!m3u.includes("gone.flac"), "missing flow track left out");
     assert.equal(plex.playlists.size, 1, "nothing uploaded during the event");
 
     plex.scans = [];
     await plugin.scheduled(base);
-    assert.deepEqual(plex.scans.sort(), ["D:\\Library\\Aurral\\Kult\\Spokojnie", "D:\\Library\\Aurral\\Żółć\\Łąka"]);
-    assert.equal(plex.uploads.at(-1).path, "D:\\Library\\Aurral\\_plex\\Wieczór.m3u");
+    assert.deepEqual(plex.scans.sort(), ["D:\\Library\\Music\\Aurral\\Kult\\Spokojnie", "D:\\Library\\Music\\Aurral\\Żółć\\Łąka"]);
+    assert.equal(plex.uploads.at(-1).path, "D:\\Library\\Music\\_plex\\Wieczór.m3u");
     assert.equal(plex.uploads.at(-1).sectionID, "3");
     assert.deepEqual(titles(), ["Wieczór:1", "Wieczór:2"]);
     const state = () => JSON.parse(readFileSync(path.join(df, "state.json"), "utf8")).playlists["42"];
@@ -170,14 +181,14 @@ for (const [mode, naming] of [["inplace", "file"], ["duplicate", "file"], ["inpl
     // Rename: the old Plex playlist and M3U go.
     await plugin.events["playlist.changed"]({ ...base, event: "playlist.changed", playlist, title: "Noc: <best>?" });
     assert.ok(!existsSync(m3uFile));
-    assert.ok(existsSync(path.join(libraryFolder, "_plex", "Noc_ _best__.m3u")), "unsafe characters replaced");
+    assert.ok(existsSync(path.join(root, "_plex", "Noc_ _best__.m3u")), "unsafe characters replaced");
     await plugin.scheduled(base);
     assert.deepEqual(titles(), ["Noc: <best>?:3", "Wieczór:1"]);
 
     // Removed: deleted from Plex straight away, hand-made one survives.
     await plugin.events["playlist.removed"]({ ...base, event: "playlist.removed", playlist: { title: "Noc: <best>?" } });
     assert.deepEqual(titles(), ["Wieczór:1"]);
-    assert.ok(!existsSync(path.join(libraryFolder, "_plex", "Noc_ _best__.m3u")));
+    assert.ok(!existsSync(path.join(root, "_plex", "Noc_ _best__.m3u")));
   });
 }
 
@@ -187,7 +198,7 @@ await check("copies left by an older version are cleaned up and the playlist get
   plex.playlists.clear();
   const df = dataFolder();
   const base = { settings, libraryFolder, dataFolder: df };
-  const guid = "com.plexapp.agents.none://D:\\Library\\Aurral\\_plex\\Discover Weekly.m3u";
+  const guid = "com.plexapp.agents.none://D:\\Library\\Music\\_plex\\Discover Weekly.m3u";
   plex.playlists.set("50", { key: "50", guid, title: "Imported playlist", items: 2 });
   plex.playlists.set("51", { key: "51", guid, title: "Imported playlist", items: 2 });
   plex.playlists.set("52", { key: "52", guid: "", title: "Imported playlist", items: 4, manual: true });
@@ -235,6 +246,36 @@ await check("Send to Plex now action and the skip-flows setting", async () => {
   assert.match(skipped.message, /Flows are turned off/);
 });
 
+await check("tracks stored where Plex cannot see them are left out and reported", async () => {
+  plex.playlists.clear();
+  const base = { settings, libraryFolder: outside, dataFolder: dataFolder() };
+  const hidden = path.join(outside, "Flow", "01 Hidden.flac");
+  mkdirSync(path.dirname(hidden), { recursive: true });
+  writeFileSync(hidden, "x");
+  const onlyHidden = { id: 30, name: "Hidden", kind: "flow", tracks: [{ path: hidden, title: "Hidden", artist: "H" }] };
+  await assert.rejects(plugin.actions.sendNow({ ...base, playlist: onlyHidden }), /Nothing sent: 1 track\(s\) are outside .* \(for example .*Hidden\.flac\)/);
+  assert.deepEqual(titles(), []);
+  const mixed = { id: 31, name: "Mixed", kind: "playlist", tracks: [t1, onlyHidden.tracks[0]] };
+  const { message } = await plugin.actions.sendNow({ ...base, playlist: mixed });
+  assert.match(message, /Sent "Mixed" to Plex \(1 tracks, 1 left out\)\. 1 track\(s\) are outside/);
+});
+
+await check("playlists written by 1.0 into the Library folder are moved", async () => {
+  plex.mode = "inplace";
+  plex.naming = "file";
+  plex.playlists.clear();
+  const df = dataFolder();
+  const old = { settings: { ...settings, playlistFolder: `${posixRoot}/Aurral/_plex` }, libraryFolder, dataFolder: df };
+  const playlist = { id: 60, name: "Moved", kind: "playlist", tracks: [t1] };
+  await plugin.actions.sendNow({ ...old, playlist });
+  assert.ok(existsSync(path.join(libraryFolder, "_plex", "Moved.m3u")));
+  await plugin.events["playlist.changed"]({ settings, libraryFolder, dataFolder: df, playlist, title: "Moved" });
+  assert.ok(!existsSync(path.join(libraryFolder, "_plex", "Moved.m3u")), "old M3U removed");
+  assert.ok(existsSync(path.join(root, "_plex", "Moved.m3u")));
+  await plugin.scheduled({ settings, libraryFolder, dataFolder: df });
+  assert.deepEqual(titles(), ["Moved:1"], "old Plex playlist replaced, not duplicated");
+});
+
 await check("scheduled never throws when Plex is down", async () => {
   const df = dataFolder();
   const down = { ...settings, plexUrl: "http://127.0.0.1:9" };
@@ -246,11 +287,12 @@ await check("Linux-style Plex prefix keeps forward slashes", async () => {
   const df = dataFolder();
   const s = { ...settings, plexPrefix: "/mnt/music/" };
   await plugin.events["playlist.changed"]({ settings: s, libraryFolder, dataFolder: df, playlist: { id: 2, name: "L", tracks: [t1] }, title: "L" });
-  const m3u = readFileSync(path.join(libraryFolder, "_plex", "L.m3u"), "utf8");
+  const m3u = readFileSync(path.join(root, "_plex", "L.m3u"), "utf8");
   assert.ok(m3u.includes("\n/mnt/music/Aurral/Kult/Spokojnie/01 Arahja.flac\n"));
   assert.ok(!m3u.includes("\r"));
 });
 
 server.close();
 rmSync(root, { recursive: true, force: true });
+rmSync(outside, { recursive: true, force: true });
 console.log(`\n${passed} passed`);

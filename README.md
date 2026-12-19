@@ -10,7 +10,7 @@ It works for any path difference, not only Windows: for example `/data` in Aurra
 
 1. **A playlist changes in Aurral.** The plugin rewrites every track path, for example
    `/data/Aurral/Kult/Spokojnie/01 Arahja.flac` → `D:\Library\Aurral\Kult\Spokojnie\01 Arahja.flac`,
-   and writes a Plex copy of the playlist to `<Library folder>/_plex/<playlist name>.m3u`. Tracks that are not on disk (flow tracks come and go) are left out.
+   and writes a Plex copy of the playlist to `<Aurral path prefix>/_plex/<playlist name>.m3u`, for example `/music/_plex`, which Plex sees as `D:\Library\Music\_plex`. Tracks that are not on disk (flow tracks come and go) are left out, and so are tracks outside the Aurral path prefix, because Plex cannot see them; the log names an example.
 2. **Every 15 minutes**, for each playlist that changed, the plugin asks Plex to scan the folders of its tracks, waits for the scan, then imports the M3U into Plex (`/playlists/upload`).
    If Plex has not indexed every track yet, it tries again on the next run, up to 8 times.
 3. **A playlist is removed in Aurral.** The plugin deletes the Plex playlist it made, and its M3U.
@@ -20,7 +20,8 @@ The plugin only changes Plex playlists it made itself. A playlist you made by ha
 
 ## Before you install
 
-- The folder Aurral downloads into (Settings → Library → Library folder) must be in a Plex **music** library, as Plex sees it. For example, with Aurral's Library folder at `/data/Aurral` and `/data` being `D:\Library` on the Plex machine, add `D:\Library\Aurral` to a Plex music library, either as its own library or as an extra folder in your existing one.
+- Pick the **Aurral path prefix**: a folder mounted into the Aurral container that Plex can also see, and that holds the tracks your playlists use. For example, with `/mnt/plex/Library/Music:/music` in Aurral's Docker volumes and the same share being `D:\Library\Music` on the Plex machine, the prefixes are `/music` and `D:\Library\Music`.
+- That folder must be in a Plex **music** library. Tracks Aurral keeps anywhere else (for example a download folder only Aurral can see) cannot be in a Plex playlist, so they are left out.
 - Find your Plex token: follow Plex's guide [Finding an authentication token / X-Plex-Token](https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token/).
 
 ## Install
@@ -43,13 +44,13 @@ A new plugin starts turned off. Fill in the settings, select **Test**, then turn
 |---|---|---|
 | Plex URL | `http://192.168.1.20:32400` | Plex as Aurral can reach it. |
 | Plex token | | Your X-Plex-Token. |
-| Aurral path prefix | `/data` | Start of the paths as Aurral sees them. Blank means `/data`. |
-| Plex path prefix | `D:\Library` | The same folder as Plex sees it. A drive letter or `\\server\share` makes the plugin write backslashes and Windows line endings. |
-| Plex music library ID | `3` | Optional. Blank picks the music library whose folders contain the Library folder. |
-| Playlist subfolder | `_plex` | Where the Plex copies of the playlists go, inside the Library folder. |
+| Aurral path prefix | `/music` | A folder as Aurral sees it that Plex can also see. Blank means `/data`. |
+| Plex path prefix | `D:\Library\Music` | The same folder as Plex sees it. A drive letter or `\\server\share` makes the plugin write backslashes and Windows line endings. |
+| Plex music library ID | `3` | Optional. Blank picks the music library that holds the playlist folder, or else one with a folder under the Plex path prefix. |
+| Playlist folder | `_plex` | Where the Plex copies of the playlists go: a folder name under the Aurral path prefix, or a full container path under it such as `/music/Playlists`. |
 | Skip flows | off | Turn on to send only static playlists. |
 
-**Test** checks that Plex answers, that the token works, which music library will be used, and that it contains the Library folder. It tells you how your Library folder maps, for example: `/data/Aurral is D:\Library\Aurral in Plex library "Music" (ID 3)`.
+**Test** checks that Plex answers, that the token works and which music library will be used, and tells you where the playlists go, for example: `Playlists go to /music/_plex, which Plex sees as D:\Library\Music\_plex.` It also warns you if Aurral's Library folder is outside the Aurral path prefix.
 
 Once the plugin works, turn **off** Aurral's own **Send playlists** (Settings → Listening → Plex) so the two don't fight. You can keep Plex connected in Aurral for play history.
 

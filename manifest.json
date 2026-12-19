@@ -1,13 +1,13 @@
 {
   "id": "plex-playlist-sync",
   "name": "Plex Playlist Sync",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "api": 1,
   "description": "Sends Aurral playlists and flows to a Plex server that sees your music under a different path, such as Plex on Windows with Aurral in Docker.",
   "repository": "https://github.com/Citr0sCo/aurral-plex-playlist-sync",
   "uses": [
     "Your Plex Media Server (the URL you enter)",
-    "Writes M3U files into a subfolder of the Library folder"
+    "Writes M3U files into a folder Plex can see"
   ],
   "settings": [
     {
@@ -29,8 +29,8 @@
       "key": "aurralPrefix",
       "label": "Aurral path prefix",
       "type": "text",
-      "placeholder": "/data",
-      "help": "Start of the track paths as Aurral sees them. Blank means /data."
+      "placeholder": "/music",
+      "help": "Folder as Aurral sees it (a container path) that Plex can also see. Blank means /data."
     },
     {
       "key": "plexPrefix",
@@ -38,7 +38,7 @@
       "type": "text",
       "required": true,
       "placeholder": "D:\\Library",
-      "help": "The same folder as Plex sees it. A drive letter or \\\\server\\share switches paths to backslashes."
+      "help": "The same folder as Plex sees it, such as D:\\Library\\Music. A drive letter or \\\\server\\share switches paths to backslashes."
     },
     {
       "key": "sectionId",
@@ -49,10 +49,10 @@
     },
     {
       "key": "playlistFolder",
-      "label": "Playlist subfolder",
+      "label": "Playlist folder",
       "type": "text",
       "placeholder": "_plex",
-      "help": "Folder inside the Library folder where Plex copies of the playlists are written. Blank means _plex."
+      "help": "Where Plex copies of the playlists are written: a folder name under the Aurral path prefix, or a full container path under it. Blank means _plex."
     },
     {
       "key": "skipFlows",

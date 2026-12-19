@@ -29,13 +29,19 @@ function config(settings = {}) {
   const plexPrefix = text(settings.plexPrefix);
   const windows = /^[A-Za-z]:/.test(plexPrefix) || /^\\\\/.test(plexPrefix);
   const sep = windows ? "\\" : "/";
+  const aurralPrefix = toPosix(text(settings.aurralPrefix) || "/data").replace(/\/+$/, "");
+  // Playlist folder: an absolute container path, or a folder name under the Aurral path prefix.
+  const folder = toPosix(text(settings.playlistFolder)).replace(/\/+$/, "");
+  const playlistDir = /^(\/|[A-Za-z]:\/)/.test(folder)
+    ? folder
+    : `${aurralPrefix}/${folder.replace(/^\/+/, "") || "_plex"}`;
   return {
     plexUrl: text(settings.plexUrl).replace(/\/+$/, ""),
     plexToken: text(settings.plexToken),
     sectionId: text(settings.sectionId),
-    aurralPrefix: toPosix(text(settings.aurralPrefix) || "/data").replace(/\/+$/, ""),
+    aurralPrefix,
     plexPrefix: plexPrefix.replace(/[\\/]+$/, ""),
-    subfolder: text(settings.playlistFolder).replace(/^[\\/]+|[\\/]+$/g, "") || "_plex",
+    playlistDir,
     skipFlows: settings.skipFlows === true || settings.skipFlows === "true",
     windows,
     sep,
@@ -191,8 +197,8 @@ async function deletePlexPlaylist(c, ratingKey) {
   await plex(c, "DELETE", `/playlists/${encodeURIComponent(ratingKey)}`, { allow404: true });
 }
 
-/** Finds the Plex music library to use and checks it can see the Library folder. */
-async function resolveSection(c, libraryFolder) {
+/** Finds the Plex music library to use for the playlists. */
+async function resolveSection(c) {
   const data = await plex(c, "GET", "/library/sections");
   const sections = (data?.MediaContainer?.Directory ?? []).map((d) => ({
     key: String(d.key),
@@ -200,24 +206,26 @@ async function resolveSection(c, libraryFolder) {
     type: d.type,
     locations: (d.Location ?? []).map((l) => l.path),
   }));
-  const target = mapPath(libraryFolder, c);
+  const target = mapPath(c.playlistDir, c);
   if (!target) {
-    throw new Error(
-      `The Library folder ${libraryFolder} is not under the Aurral path prefix ${c.aurralPrefix}`,
-    );
+    throw new Error(`The playlist folder ${c.playlistDir} is not under the Aurral path prefix ${c.aurralPrefix}`);
   }
+  // A music library that holds the playlist folder, or failing that one with a folder under the Plex path prefix.
   const covers = (s) => s.locations.some((loc) => isInside(target, loc, c));
+  const related = (s) => covers(s) || s.locations.some((loc) => isInside(loc, c.plexPrefix, c));
   let section;
   if (c.sectionId) {
     section = sections.find((s) => s.key === c.sectionId);
     if (!section) throw new Error(`Plex has no library with ID ${c.sectionId}`);
     if (section.type !== "artist") throw new Error(`Plex library "${section.title}" is not a music library`);
   } else {
-    section = sections.find((s) => s.type === "artist" && covers(s));
+    section =
+      sections.find((s) => s.type === "artist" && covers(s)) ??
+      sections.find((s) => s.type === "artist" && related(s));
     if (!section) {
       const music = sections.filter((s) => s.type === "artist");
       throw new Error(
-        `No Plex music library has a folder containing ${target}. ` +
+        `No Plex music library has a folder containing ${target} or inside ${c.plexPrefix}. ` +
           (music.length
             ? `Music libraries: ${music.map((s) => `"${s.title}" (${s.locations.join(", ")})`).join("; ")}. `
             : "") +
@@ -225,7 +233,7 @@ async function resolveSection(c, libraryFolder) {
       );
     }
   }
-  return { section, target, covered: covers(section), sections };
+  return { section, target, covered: related(section), sections };
 }
 
 // --------------------------------------------------------------- playlists
@@ -255,11 +263,11 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
   const state = await loadState(dataFolder);
   const displayTitle = String(title ?? playlist.title ?? playlist.name ?? `Playlist ${playlist.id}`).trim();
   const fileBase = safeFileName(displayTitle);
-  const outDir = path.join(libraryFolder, c.subfolder);
-  const m3uPath = path.join(outDir, `${fileBase}.m3u`);
+  const outDir = c.playlistDir;
+  const m3uPath = path.posix.join(outDir, `${fileBase}.m3u`);
   const plexM3uPath = mapPath(m3uPath, c);
   if (!plexM3uPath) {
-    throw new Error(`The Library folder ${libraryFolder} is not under the Aurral path prefix ${c.aurralPrefix}`);
+    throw new Error(`The playlist folder ${outDir} is not under the Aurral path prefix ${c.aurralPrefix}`);
   }
 
   const eol = c.windows ? "\r\n" : "\n";
@@ -268,6 +276,7 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
   let included = 0;
   let missing = 0;
   let unmapped = 0;
+  let unmappedExample = null;
   for (const track of playlist.tracks ?? []) {
     if (!track?.path) {
       missing++;
@@ -280,7 +289,8 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
     }
     const mapped = mapPath(local, c);
     if (!mapped) {
-      unmapped++;
+      unmapped++; // Plex cannot see this file, so it cannot be in a Plex playlist
+      unmappedExample ??= local;
       continue;
     }
     const secs = track.durationMs ? Math.round(track.durationMs / 1000) : -1;
@@ -298,8 +308,8 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
 
   const id = String(playlist.id);
   const prev = state.playlists[id];
-  if (prev && prev.fileBase !== fileBase) {
-    // Renamed: Plex names imported playlists after the file, so the old one goes.
+  if (prev && prev.m3uPath !== m3uPath) {
+    // Renamed or moved: Plex ties an imported playlist to its file, so the old one goes.
     await rm(prev.m3uPath, { force: true });
     if (prev.ratingKey) state.removals.push({ ratingKey: prev.ratingKey, title: prev.plexTitle });
   }
@@ -315,7 +325,8 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
     expected: included,
     missing,
     unmapped,
-    ratingKey: prev && prev.fileBase === fileBase ? prev.ratingKey ?? null : null,
+    unmappedExample,
+    ratingKey: prev && prev.m3uPath === m3uPath ? prev.ratingKey ?? null : null,
     pending: true,
     attempts: 0,
     rev: (prev?.rev ?? 0) + 1,
@@ -326,7 +337,11 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
   await saveState(dataFolder, state);
 
   if (unmapped) {
-    console.warn(LOG, `"${displayTitle}": ${unmapped} track(s) are outside ${c.aurralPrefix} and were left out`);
+    console.warn(
+      LOG,
+      `"${displayTitle}": left out ${unmapped} of ${(playlist.tracks ?? []).length} tracks because they are ` +
+        `outside ${c.aurralPrefix}, where Plex cannot see them (for example ${unmappedExample})`,
+    );
   }
   console.log(
     LOG,
@@ -435,7 +450,7 @@ async function uploadOne(c, sectionKey, entry) {
 }
 
 /** Sends pending playlists to Plex. With onlyId, sends that one whether pending or not. */
-async function syncPending({ settings, libraryFolder, dataFolder }, { onlyId = null } = {}) {
+async function syncPending({ settings, dataFolder }, { onlyId = null } = {}) {
   const c = config(settings);
   requireConfig(c);
   const state = await loadState(dataFolder);
@@ -446,7 +461,7 @@ async function syncPending({ settings, libraryFolder, dataFolder }, { onlyId = n
   const entries = Object.values(state.playlists).filter((e) => (onlyId ? e.id === String(onlyId) : e.pending));
   if (!entries.length) return [];
 
-  const { section } = await resolveSection(c, libraryFolder);
+  const { section } = await resolveSection(c);
   await requestScans(c, section.key, entries);
   if (entries.some((e) => e.expected > 0)) await new Promise((r) => setTimeout(r, SCAN_WAIT_MS));
 
@@ -460,7 +475,7 @@ async function syncPending({ settings, libraryFolder, dataFolder }, { onlyId = n
       const current = state.playlists[entry.id];
       if (!current) {
         if (entry.ratingKey) state.removals.push({ ratingKey: entry.ratingKey, title: entry.plexTitle });
-      } else if (current !== entry && current.fileBase === entry.fileBase) {
+      } else if (current !== entry && current.m3uPath === entry.m3uPath) {
         current.ratingKey = entry.ratingKey;
       } else if (current !== entry && entry.ratingKey && entry.ratingKey !== current.ratingKey) {
         state.removals.push({ ratingKey: entry.ratingKey, title: entry.plexTitle }); // renamed meanwhile
@@ -497,17 +512,26 @@ export default {
     requireConfig(c);
     const root = await plex(c, "GET", "/");
     const server = root?.MediaContainer?.friendlyName ?? "Plex";
-    const { section, target, covered } = await resolveSection(c, libraryFolder);
+    const { section, target, covered } = await resolveSection(c);
     if (!covered) {
       throw new Error(
-        `Plex library "${section.title}" has no folder containing ${target} ` +
+        `Plex library "${section.title}" has no folder inside ${c.plexPrefix} ` +
           `(its folders: ${section.locations.join(", ") || "none"})`,
       );
     }
-    await mkdir(path.join(libraryFolder, c.subfolder), { recursive: true });
-    return {
-      message: `Connected to ${server}. ${libraryFolder} is ${target} in Plex library "${section.title}" (ID ${section.key}).`,
-    };
+    await mkdir(c.playlistDir, { recursive: true });
+    await makeReadable(c.playlistDir, DIR_MODE);
+    const parts = [
+      `Connected to ${server}, music library "${section.title}" (ID ${section.key}).`,
+      `Playlists go to ${c.playlistDir}, which Plex sees as ${target}.`,
+    ];
+    if (libraryFolder && !mapPath(libraryFolder, c)) {
+      parts.push(
+        `Note: Aurral's Library folder ${libraryFolder} is outside ${c.aurralPrefix}, so Plex cannot see tracks ` +
+          "stored there and they will be left out of the playlists.",
+      );
+    }
+    return { message: parts.join(" ") };
   },
 
   async scheduled(input) {
@@ -525,15 +549,20 @@ export default {
       if (written.skipped) return { message: "Flows are turned off in the plugin settings" };
       const [result] = await syncPending(input, { onlyId: input.playlist.id });
       if (!result) return { message: "Nothing to send" };
-      if (result.error) throw new Error(result.error);
       const { entry, matched } = result;
-      const extra = entry.missing ? `, ${entry.missing} not on disk` : "";
-      return {
-        message:
-          matched >= entry.expected
-            ? `Sent "${entry.title}" to Plex (${matched} tracks${extra})`
-            : `Sent "${entry.title}"; Plex matched ${matched} of ${entry.expected} tracks so far and will be retried`,
-      };
+      const outside = entry.unmapped
+        ? `${entry.unmapped} track(s) are outside ${config(input.settings).aurralPrefix}, where Plex cannot see them ` +
+          `(for example ${entry.unmappedExample})`
+        : "";
+      if (entry.expected === 0 && entry.unmapped) throw new Error(`Nothing sent: ${outside}`);
+      if (result.error) throw new Error(outside ? `${result.error}. Also, ${outside}` : result.error);
+      const extra =
+        (entry.missing ? `, ${entry.missing} not on disk` : "") + (entry.unmapped ? `, ${entry.unmapped} left out` : "");
+      const sent =
+        matched >= entry.expected
+          ? `Sent "${entry.title}" to Plex (${matched} tracks${extra})`
+          : `Sent "${entry.title}"; Plex matched ${matched} of ${entry.expected} tracks so far and will be retried`;
+      return { message: outside ? `${sent}. ${outside}` : sent };
     },
   },
 
