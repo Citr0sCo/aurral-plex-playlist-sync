@@ -12,7 +12,7 @@
 // sendNow action    -> do both steps for one playlist right away
 
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const LOG = "[plex-playlist-sync]";
@@ -230,6 +230,21 @@ async function resolveSection(c, libraryFolder) {
 
 // --------------------------------------------------------------- playlists
 
+// Plex reads the M3U from another machine (often over SMB or NFS), so the folder and
+// files must be readable by everyone, whatever umask the Aurral container runs with.
+const DIR_MODE = 0o775;
+const FILE_MODE = 0o664;
+let chmodWarned = false;
+
+async function makeReadable(target, mode) {
+  try {
+    await chmod(target, mode);
+  } catch (err) {
+    if (!chmodWarned) console.warn(LOG, `could not set permissions on ${target}: ${err.message}`);
+    chmodWarned = true;
+  }
+}
+
 /** Writes the Plex M3U for one playlist and records it as pending. */
 async function writePlaylist({ playlist, title, settings, libraryFolder, dataFolder }) {
   const c = config(settings);
@@ -276,7 +291,9 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
   }
 
   await mkdir(outDir, { recursive: true });
+  await makeReadable(outDir, DIR_MODE);
   await writeFile(`${m3uPath}.tmp`, lines.join(eol) + eol, "utf8");
+  await makeReadable(`${m3uPath}.tmp`, FILE_MODE);
   await rename(`${m3uPath}.tmp`, m3uPath);
 
   const id = String(playlist.id);
@@ -400,7 +417,7 @@ async function uploadOne(c, sectionKey, entry) {
   if (!mine) {
     throw new Error(
       `Plex made no playlist from ${entry.plexM3uPath}. Check that Plex can open that file ` +
-        `and has these tracks in its library (Plex has ${all.length} other audio playlists)`,
+        `and has these tracks in its library (Plex lists ${all.length} audio playlists)`,
     );
   }
   // Remove copies this plugin left behind: earlier imports of the same file, and the previous playlist.
