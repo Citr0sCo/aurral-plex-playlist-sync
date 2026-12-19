@@ -13,6 +13,7 @@ It works for any path difference, not only Windows: for example `/data` in Aurra
    and writes a Plex copy of the playlist to `<Aurral path prefix>/_plex/<playlist name>.m3u`, for example `/music/_plex`, which Plex sees as `D:\Library\Music\_plex`. Tracks that are not on disk (flow tracks come and go) are left out, and so are tracks outside the Aurral path prefix, because Plex cannot see them; the log names an example.
 2. **Every 15 minutes**, for each playlist that changed, the plugin asks Plex to scan the folders of its tracks, waits for the scan, then imports the M3U into Plex (`/playlists/upload`).
    If Plex has not indexed every track yet, it tries again on the next run, up to 8 times.
+   After each import it uploads the playlist's cover from Aurral (the `.webp`, `.jpg` or `.png` Aurral keeps beside its own M3U in `_playlists`) as the Plex poster. Every run also checks for covers Aurral drew or changed later, and sends only those.
 3. **A playlist is removed in Aurral.** The plugin deletes the Plex playlist it made, and its M3U.
 4. **Send to Plex now** on a playlist's menu does all of this for one playlist right away.
 
@@ -49,6 +50,7 @@ A new plugin starts turned off. Fill in the settings, select **Test**, then turn
 | Plex music library ID | `3` | Optional. Blank picks the music library that holds the playlist folder, or else one with a folder under the Plex path prefix. |
 | Playlist folder | `_plex` | Where the Plex copies of the playlists go: a folder name under the Aurral path prefix, or a full container path under it such as `/music/Playlists`. |
 | Skip flows | off | Turn on to send only static playlists. |
+| Skip artwork | off | Turn on to keep Plex's own playlist covers. |
 
 **Test** checks that Plex answers, that the token works and which music library will be used, and tells you where the playlists go, for example: `Playlists go to /music/_plex, which Plex sees as D:\Library\Music\_plex.` It also warns you if Aurral's Library folder is outside the Aurral path prefix.
 
@@ -56,6 +58,7 @@ Once the plugin works, turn **off** Aurral's own **Send playlists** (Settings â†
 
 ## Things to know
 
+- **Flows.** A flow refreshes by clearing its tracks and downloading new ones, and the plugin follows along as tracks arrive. While a flow has no tracks yet, Plex keeps last round's playlist (Plex cannot hold an empty one), so its ID and any pins stay. After moving Aurral's Library folder, flows stay empty until they next refresh; refresh them in Aurral to fill them now.
 - **Timing.** Changes reach Plex on the next 15-minute run, or right away with **Send to Plex now**.
 - **Playlist names.** The plugin gives each Plex playlist its Aurral name. Only the M3U file name has characters Windows does not allow (`< > : " / \ | ? *`) replaced by `_`. Renaming a playlist in Aurral replaces it in Plex.
 - **Re-imports.** Plex updates a playlist imported from the same file in place. If it ever makes a new one instead, the plugin deletes the older copies, so a poster or description you set in Plex on a synced playlist may not survive a change.

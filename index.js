@@ -12,7 +12,7 @@
 // sendNow action    -> do both steps for one playlist right away
 
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const LOG = "[plex-playlist-sync]";
@@ -43,6 +43,7 @@ function config(settings = {}) {
     plexPrefix: plexPrefix.replace(/[\\/]+$/, ""),
     playlistDir,
     skipFlows: settings.skipFlows === true || settings.skipFlows === "true",
+    skipArtwork: settings.skipArtwork === true || settings.skipArtwork === "true",
     windows,
     sep,
   };
@@ -153,7 +154,7 @@ function query(params) {
     .join("&");
 }
 
-async function plex(c, method, route, { timeout = PLEX_TIMEOUT_MS, allow404 = false } = {}) {
+async function plex(c, method, route, { timeout = PLEX_TIMEOUT_MS, allow404 = false, body, contentType } = {}) {
   let res;
   try {
     res = await fetch(c.plexUrl + route, {
@@ -163,7 +164,9 @@ async function plex(c, method, route, { timeout = PLEX_TIMEOUT_MS, allow404 = fa
         "X-Plex-Client-Identifier": "aurral-plex-playlist-sync",
         "X-Plex-Product": "Aurral Plex Playlist Sync",
         Accept: "application/json",
+        ...(contentType ? { "Content-Type": contentType } : {}),
       },
+      body,
       signal: AbortSignal.timeout(timeout),
     });
   } catch (err) {
@@ -172,11 +175,15 @@ async function plex(c, method, route, { timeout = PLEX_TIMEOUT_MS, allow404 = fa
   const where = route.split("?")[0]; // never log the query: it holds paths, and could hold a token
   if (res.status === 401) throw new Error("Plex refused the token (HTTP 401)");
   if (res.status === 404 && allow404) return null;
-  if (!res.ok) throw new Error(`Plex ${method} ${where} failed: HTTP ${res.status}`);
-  const body = await res.text();
-  if (!body) return null;
+  if (!res.ok) {
+    const err = new Error(`Plex ${method} ${where} failed: HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const text = await res.text();
+  if (!text) return null;
   try {
-    return JSON.parse(body);
+    return JSON.parse(text);
   } catch {
     return null;
   }
@@ -306,6 +313,11 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
   await makeReadable(`${m3uPath}.tmp`, FILE_MODE);
   await rename(`${m3uPath}.tmp`, m3uPath);
 
+  // Aurral keeps each playlist's cover next to its own M3U, with the same name: <name>.webp, .jpg or .png.
+  const artworkBase = playlist.file
+    ? toPosix(playlist.file).replace(/\.m3u8?$/i, "")
+    : path.posix.join(toPosix(libraryFolder ?? ""), "_playlists", fileBase);
+
   const id = String(playlist.id);
   const prev = state.playlists[id];
   if (prev && prev.m3uPath !== m3uPath) {
@@ -326,6 +338,8 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
     missing,
     unmapped,
     unmappedExample,
+    artworkBase,
+    artworkSig: prev && prev.m3uPath === m3uPath ? prev.artworkSig ?? null : null,
     ratingKey: prev && prev.m3uPath === m3uPath ? prev.ratingKey ?? null : null,
     pending: true,
     attempts: 0,
@@ -342,6 +356,9 @@ async function writePlaylist({ playlist, title, settings, libraryFolder, dataFol
       `"${displayTitle}": left out ${unmapped} of ${(playlist.tracks ?? []).length} tracks because they are ` +
         `outside ${c.aurralPrefix}, where Plex cannot see them (for example ${unmappedExample})`,
     );
+  }
+  if (!(playlist.tracks ?? []).length) {
+    console.log(LOG, `"${displayTitle}" has no tracks on disk yet; a flow fills up as its tracks download`);
   }
   console.log(
     LOG,
@@ -406,14 +423,26 @@ async function requestScans(c, sectionKey, entries) {
 /** Uploads one M3U, replaces the playlist this plugin made before, and checks how many tracks matched. */
 async function uploadOne(c, sectionKey, entry) {
   if (entry.expected === 0) {
-    if (entry.ratingKey) await deletePlexPlaylist(c, entry.ratingKey);
-    entry.ratingKey = null;
-    return { done: true, matched: 0 };
+    // Plex cannot hold an empty playlist. A flow is empty while it refreshes, so keep last
+    // round's Plex playlist (and its ID and pins) until new tracks arrive. An emptied static
+    // playlist is removed from Plex.
+    if (entry.ratingKey && entry.kind !== "flow") {
+      await deletePlexPlaylist(c, entry.ratingKey);
+      entry.ratingKey = null;
+    }
+    return { done: true, matched: 0, empty: true };
   }
   const before = new Set((await listAudioPlaylists(c)).map((p) => p.ratingKey));
-  await plex(c, "POST", `/playlists/upload?${query({ sectionID: sectionKey, path: entry.plexM3uPath })}`, {
-    timeout: 60000,
-  });
+  try {
+    await plex(c, "POST", `/playlists/upload?${query({ sectionID: sectionKey, path: entry.plexM3uPath })}`, {
+      timeout: 60000,
+    });
+  } catch (err) {
+    if (err.status !== 500) throw err;
+    throw new Error(
+      "Plex could not import the playlist (HTTP 500). That usually means none of its tracks are in Plex yet; will try again",
+    );
+  }
   const all = (await listAudioPlaylists(c)).filter((p) => !p.smart);
   // Plex gives a playlist imported from a file a guid that ends with the file's path,
   // and does not reliably name it after the file. Match on the guid first.
@@ -449,6 +478,54 @@ async function uploadOne(c, sectionKey, entry) {
   return { done: mine.leafCount >= entry.expected, matched: mine.leafCount };
 }
 
+const ARTWORK_TYPES = { ".webp": "image/webp", ".jpg": "image/jpeg", ".png": "image/png" };
+
+/** Uploads Aurral's cover for a playlist as its Plex poster, when it is new or has changed. */
+async function syncArtwork(c, entry) {
+  if (c.skipArtwork || !entry.ratingKey || !entry.artworkBase) return false;
+  if (existsSync(`${entry.artworkBase}.no-artwork`)) return false; // removed in Aurral
+  let file = null;
+  let info = null;
+  for (const ext of Object.keys(ARTWORK_TYPES)) {
+    try {
+      info = await stat(`${entry.artworkBase}${ext}`);
+      file = `${entry.artworkBase}${ext}`;
+      break;
+    } catch {}
+  }
+  if (!file) return false;
+  const sig = `${entry.ratingKey}|${path.posix.basename(file)}|${info.size}|${Math.round(info.mtimeMs)}`;
+  if (sig === entry.artworkSig) return false;
+  const body = await readFile(file);
+  await plex(c, "POST", `/library/metadata/${encodeURIComponent(entry.ratingKey)}/posters`, {
+    body,
+    contentType: ARTWORK_TYPES[path.posix.extname(file)],
+    timeout: 60000,
+  });
+  entry.artworkSig = sig;
+  console.log(LOG, `"${entry.title}": uploaded artwork ${path.posix.basename(file)}`);
+  return true;
+}
+
+/** Checks every synced playlist for new or changed artwork; Aurral may draw a cover after the tracks land. */
+async function syncAllArtwork({ settings, dataFolder }) {
+  const c = config(settings);
+  if (c.skipArtwork) return;
+  requireConfig(c);
+  const state = await loadState(dataFolder);
+  let changed = false;
+  for (const entry of Object.values(state.playlists)) {
+    if (entry.pending || !entry.ratingKey) continue;
+    try {
+      changed = (await syncArtwork(c, entry)) || changed;
+    } catch (err) {
+      console.warn(LOG, `"${entry.title}": artwork not uploaded: ${err.message}`);
+      if (/Could not reach Plex|HTTP 401/.test(err.message)) break;
+    }
+  }
+  if (changed) await saveState(dataFolder, state);
+}
+
 /** Sends pending playlists to Plex. With onlyId, sends that one whether pending or not. */
 async function syncPending({ settings, dataFolder }, { onlyId = null } = {}) {
   const c = config(settings);
@@ -469,14 +546,20 @@ async function syncPending({ settings, dataFolder }, { onlyId = null } = {}) {
   for (const entry of entries) {
     const rev = entry.rev;
     try {
-      const { done, matched } = await uploadOne(c, section.key, entry);
+      const { done, matched, empty } = await uploadOne(c, section.key, entry);
       entry.attempts += 1;
+      try {
+        await syncArtwork(c, entry);
+      } catch (err) {
+        console.warn(LOG, `"${entry.title}": artwork not uploaded: ${err.message}`);
+      }
       // The playlist may have changed or been removed while Plex was scanning.
       const current = state.playlists[entry.id];
       if (!current) {
         if (entry.ratingKey) state.removals.push({ ratingKey: entry.ratingKey, title: entry.plexTitle });
       } else if (current !== entry && current.m3uPath === entry.m3uPath) {
         current.ratingKey = entry.ratingKey;
+        current.artworkSig = entry.artworkSig;
       } else if (current !== entry && entry.ratingKey && entry.ratingKey !== current.ratingKey) {
         state.removals.push({ ratingKey: entry.ratingKey, title: entry.plexTitle }); // renamed meanwhile
       }
@@ -490,8 +573,12 @@ async function syncPending({ settings, dataFolder }, { onlyId = null } = {}) {
       } else {
         entry.lastError = `Plex matched ${matched} of ${entry.expected} tracks; will try again`;
       }
-      console.log(LOG, `"${entry.title}": Plex has ${matched} of ${entry.expected} tracks`);
-      results.push({ entry, matched });
+      if (empty) {
+        console.log(LOG, `"${entry.title}": no tracks yet, nothing to send` + (entry.ratingKey ? "; kept the Plex playlist from last time" : ""));
+      } else {
+        console.log(LOG, `"${entry.title}": Plex has ${matched} of ${entry.expected} tracks`);
+      }
+      results.push({ entry, matched, empty });
     } catch (err) {
       entry.attempts += 1;
       entry.lastError = err.message;
@@ -538,6 +625,7 @@ export default {
     // Plex being down for a while must not count against the plugin, so errors are logged, not thrown.
     try {
       await syncPending(input);
+      await syncAllArtwork(input);
     } catch (err) {
       console.warn(LOG, "sync skipped:", err.message);
     }
@@ -549,13 +637,22 @@ export default {
       if (written.skipped) return { message: "Flows are turned off in the plugin settings" };
       const [result] = await syncPending(input, { onlyId: input.playlist.id });
       if (!result) return { message: "Nothing to send" };
-      const { entry, matched } = result;
+      const { entry, matched, empty } = result;
       const outside = entry.unmapped
         ? `${entry.unmapped} track(s) are outside ${config(input.settings).aurralPrefix}, where Plex cannot see them ` +
           `(for example ${entry.unmappedExample})`
         : "";
       if (entry.expected === 0 && entry.unmapped) throw new Error(`Nothing sent: ${outside}`);
       if (result.error) throw new Error(outside ? `${result.error}. Also, ${outside}` : result.error);
+      if (empty) {
+        return {
+          message:
+            `"${entry.title}" has no tracks on disk yet, so there is nothing to send. ` +
+            (entry.kind === "flow"
+              ? "A flow fills up as its tracks download; it is sent automatically once they arrive."
+              : "It is sent automatically once it has tracks."),
+        };
+      }
       const extra =
         (entry.missing ? `, ${entry.missing} not on disk` : "") + (entry.unmapped ? `, ${entry.unmapped} left out` : "");
       const sent =

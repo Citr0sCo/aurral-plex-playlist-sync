@@ -30,9 +30,9 @@ const t3 = track("Kult/Spokojnie/03 Do Ani.flac", "Do Ani", "Kult");
 const gone = { path: path.join(libraryFolder, "Flow", "gone.flac"), title: "Gone", artist: "Nobody" };
 
 // ---- fake Plex
-const plex = { mode: "inplace", naming: "file", playlists: new Map(), nextKey: 100, scans: [], uploads: [], token: "secret" };
+const plex = { mode: "inplace", naming: "file", posters: [], playlists: new Map(), nextKey: 100, scans: [], uploads: [], token: "secret" };
 const fromPlex = (p) => path.join(root, ...p.replace(/^D:\\Library\\Music\\?/i, "").split("\\"));
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://x");
   const send = (code, body) => {
     res.writeHead(code, { "Content-Type": "application/json" });
@@ -75,9 +75,17 @@ const server = http.createServer((req, res) => {
     // Real Plex: guid ends with the file path; the title is not always the file name.
     const guid = `com.plexapp.agents.none://${m3u}`;
     const title = plex.naming === "file" ? path.win32.basename(m3u, ".m3u") : "Imported playlist";
+    if (items === 0) return send(500); // real Plex errors when nothing in the file matches
     const existing = [...plex.playlists.values()].find((p) => p.guid === guid);
     if (plex.mode === "inplace" && existing) existing.items = items;
     else plex.playlists.set(String(plex.nextKey), { key: String(plex.nextKey++), guid, title, items });
+    return send(200);
+  }
+  const poster = url.pathname.match(/^\/library\/metadata\/(\w+)\/posters$/);
+  if (req.method === "POST" && poster) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    plex.posters.push({ key: poster[1], type: req.headers["content-type"], bytes: Buffer.concat(chunks).toString() });
     return send(200);
   }
   const del = url.pathname.match(/^\/playlists\/(\w+)$/);
@@ -274,6 +282,83 @@ await check("playlists written by 1.0 into the Library folder are moved", async 
   assert.ok(existsSync(path.join(root, "_plex", "Moved.m3u")));
   await plugin.scheduled({ settings, libraryFolder, dataFolder: df });
   assert.deepEqual(titles(), ["Moved:1"], "old Plex playlist replaced, not duplicated");
+});
+
+await check("artwork from Aurral's _playlists folder becomes the Plex poster, and only changes are re-sent", async () => {
+  plex.mode = "inplace";
+  plex.naming = "file";
+  plex.playlists.clear();
+  plex.posters = [];
+  const df = dataFolder();
+  const base = { settings, libraryFolder, dataFolder: df };
+  const lists = path.join(libraryFolder, "_playlists");
+  mkdirSync(lists, { recursive: true });
+  writeFileSync(path.join(lists, "Rano.m3u"), "#EXTM3U\n");
+  writeFileSync(path.join(lists, "Rano.webp"), "cover-1");
+  const playlist = { id: 11, name: "Rano", kind: "playlist", file: path.join(lists, "Rano.m3u"), tracks: [t1] };
+  await plugin.events["playlist.changed"]({ ...base, playlist, title: "Rano" });
+  await plugin.scheduled(base);
+  assert.equal(plex.posters.length, 1);
+  assert.deepEqual(plex.posters[0], { key: [...plex.playlists.keys()][0], type: "image/webp", bytes: "cover-1" });
+
+  await plugin.scheduled(base); // unchanged: not sent again
+  assert.equal(plex.posters.length, 1);
+
+  // Aurral redraws the cover later (as a .jpg here): the sweep sends the new one.
+  rmSync(path.join(lists, "Rano.webp"));
+  writeFileSync(path.join(lists, "Rano.jpg"), "cover-2");
+  await plugin.scheduled(base);
+  assert.equal(plex.posters.length, 2);
+  assert.equal(plex.posters[1].type, "image/jpeg");
+  assert.equal(plex.posters[1].bytes, "cover-2");
+
+  // Artwork removed in Aurral, or the Skip artwork setting: nothing is sent.
+  writeFileSync(path.join(lists, "Rano.jpg"), "cover-3");
+  writeFileSync(path.join(lists, "Rano.no-artwork"), "");
+  await plugin.scheduled(base);
+  rmSync(path.join(lists, "Rano.no-artwork"));
+  await plugin.scheduled({ ...base, settings: { ...settings, skipArtwork: true } });
+  assert.equal(plex.posters.length, 2);
+});
+
+await check("an empty flow keeps last round's Plex playlist; Send to Plex now explains why nothing is sent", async () => {
+  plex.mode = "inplace";
+  plex.naming = "file";
+  plex.playlists.clear();
+  const df = dataFolder();
+  const base = { settings, libraryFolder, dataFolder: df };
+  const flow = { id: 70, name: "Release Radar", kind: "flow", tracks: [t1, t3] };
+  await plugin.events["playlist.changed"]({ ...base, playlist: flow, title: "Release Radar" });
+  await plugin.scheduled(base);
+  const key = [...plex.playlists.keys()][0];
+  assert.deepEqual(titles(), ["Release Radar:2"]);
+  // Refresh starts: Aurral sends the flow with no tracks.
+  const { message } = await plugin.actions.sendNow({ ...base, playlist: { ...flow, tracks: [] } });
+  assert.match(message, /has no tracks on disk yet.*flow fills up/);
+  assert.deepEqual(titles(), ["Release Radar:2"], "old Plex playlist kept");
+  // New tracks arrive: same Plex playlist is updated in place.
+  await plugin.events["playlist.changed"]({ ...base, playlist: { ...flow, tracks: [t2] }, title: "Release Radar" });
+  await plugin.scheduled(base);
+  assert.deepEqual(titles(), ["Release Radar:1"]);
+  assert.equal([...plex.playlists.keys()][0], key, "same Plex playlist ID");
+  // An emptied static playlist is removed from Plex instead.
+  const pl = { id: 71, name: "Static", kind: "playlist", tracks: [t1] };
+  await plugin.actions.sendNow({ ...base, playlist: pl });
+  await plugin.actions.sendNow({ ...base, playlist: { ...pl, tracks: [] } });
+  assert.deepEqual(titles(), ["Release Radar:1"]);
+});
+
+await check("Plex's HTTP 500 for a file with no known tracks reads as 'will try again'", async () => {
+  plex.playlists.clear();
+  const df = dataFolder();
+  const base = { settings, libraryFolder, dataFolder: df };
+  const ghost = track("Ghost/Album/01 - Ghost.flac", "Ghost", "Ghost");
+  await plugin.events["playlist.changed"]({ ...base, playlist: { id: 80, name: "Ghost", tracks: [ghost] }, title: "Ghost" });
+  rmSync(ghost.path); // on disk when Aurral wrote the playlist, but Plex never indexed it
+  await plugin.scheduled(base);
+  const s = JSON.parse(readFileSync(path.join(df, "state.json"), "utf8")).playlists["80"];
+  assert.equal(s.pending, true);
+  assert.match(s.lastError, /none of its tracks are in Plex yet; will try again/);
 });
 
 await check("scheduled never throws when Plex is down", async () => {
