@@ -1,0 +1,80 @@
+{
+  "id": "plex-playlist-sync",
+  "name": "Plex Playlist Sync",
+  "version": "1.0.0",
+  "api": 1,
+  "description": "Sends Aurral playlists and flows to a Plex server that sees your music under a different path, such as Plex on Windows with Aurral in Docker.",
+  "repository": "https://github.com/Citr0sCo/aurral-plex-playlist-sync",
+  "uses": [
+    "Your Plex Media Server (the URL you enter)",
+    "Writes M3U files into a subfolder of the Library folder"
+  ],
+  "settings": [
+    {
+      "key": "plexUrl",
+      "label": "Plex URL",
+      "type": "text",
+      "required": true,
+      "placeholder": "http://192.168.1.20:32400",
+      "help": "Address of Plex Media Server as Aurral can reach it."
+    },
+    {
+      "key": "plexToken",
+      "label": "Plex token",
+      "type": "password",
+      "required": true,
+      "help": "Your X-Plex-Token. See the plugin README for how to find it."
+    },
+    {
+      "key": "aurralPrefix",
+      "label": "Aurral path prefix",
+      "type": "text",
+      "placeholder": "/data",
+      "help": "Start of the track paths as Aurral sees them. Blank means /data."
+    },
+    {
+      "key": "plexPrefix",
+      "label": "Plex path prefix",
+      "type": "text",
+      "required": true,
+      "placeholder": "D:\\Library",
+      "help": "The same folder as Plex sees it. A drive letter or \\\\server\\share switches paths to backslashes."
+    },
+    {
+      "key": "sectionId",
+      "label": "Plex music library ID",
+      "type": "text",
+      "placeholder": "Found automatically",
+      "help": "Optional. Blank picks the music library whose folders contain the Library folder."
+    },
+    {
+      "key": "playlistFolder",
+      "label": "Playlist subfolder",
+      "type": "text",
+      "placeholder": "_plex",
+      "help": "Folder inside the Library folder where Plex copies of the playlists are written. Blank means _plex."
+    },
+    {
+      "key": "skipFlows",
+      "label": "Skip flows",
+      "type": "boolean",
+      "help": "Turn on to send only static playlists, not flows."
+    }
+  ],
+  "test": true,
+  "actions": [
+    {
+      "id": "sendNow",
+      "label": "Send to Plex now",
+      "target": "playlist",
+      "admin": false,
+      "background": true
+    }
+  ],
+  "events": ["playlist.changed", "playlist.removed"],
+  "downloadSource": null,
+  "importList": null,
+  "radio": false,
+  "schedule": "15m",
+  "apiAccess": false
+}
