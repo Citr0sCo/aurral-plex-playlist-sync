@@ -94,6 +94,17 @@ export function safeFileName(title) {
   return name.slice(0, 150);
 }
 
+/** True if a Plex playlist guid ends with the given M3U path (it may be URL-encoded). */
+function guidMatches(guid, m3uPath, c) {
+  if (!guid) return false;
+  let decoded = guid;
+  try {
+    decoded = decodeURIComponent(guid);
+  } catch {}
+  const want = pathKey(m3uPath, c).toLowerCase();
+  return [guid, decoded].some((g) => pathKey(g, c).toLowerCase().endsWith(want));
+}
+
 function sameTitle(a, b) {
   return String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
 }
@@ -170,6 +181,7 @@ async function listAudioPlaylists(c) {
   return (data?.MediaContainer?.Metadata ?? []).map((p) => ({
     ratingKey: String(p.ratingKey),
     title: p.title,
+    guid: p.guid ?? "",
     leafCount: Number(p.leafCount ?? 0),
     smart: p.smart === true || p.smart === 1 || p.smart === "1",
   }));
@@ -370,17 +382,36 @@ async function uploadOne(c, sectionKey, entry) {
   await plex(c, "POST", `/playlists/upload?${query({ sectionID: sectionKey, path: entry.plexM3uPath })}`, {
     timeout: 60000,
   });
-  const after = (await listAudioPlaylists(c)).filter(
-    (p) => !p.smart && (sameTitle(p.title, entry.plexTitle) || sameTitle(p.title, entry.title)),
-  );
-  // Only ever adopt a playlist this upload made or one this plugin made before,
-  // never a hand-made playlist that happens to share the name.
+  const all = (await listAudioPlaylists(c)).filter((p) => !p.smart);
+  // Plex gives a playlist imported from a file a guid that ends with the file's path,
+  // and does not reliably name it after the file. Match on the guid first.
+  const fromOurFile = all.filter((p) => guidMatches(p.guid, entry.plexM3uPath, c));
+  const fresh = all.filter((p) => !before.has(p.ratingKey));
+  const titled = (p) => sameTitle(p.title, entry.plexTitle) || sameTitle(p.title, entry.title);
+  // Only ever adopt a playlist made from our file, one this upload just made, or one this
+  // plugin made before; never a hand-made playlist that happens to share the name.
   const mine =
-    after.find((p) => !before.has(p.ratingKey)) ?? // Plex made a new playlist
-    after.find((p) => p.ratingKey === entry.ratingKey); // Plex updated ours in place
-  if (!mine) throw new Error(`Plex did not create "${entry.plexTitle}"; no track in it matched yet`);
-  if (entry.ratingKey && entry.ratingKey !== mine.ratingKey && after.some((p) => p.ratingKey === entry.ratingKey)) {
-    await deletePlexPlaylist(c, entry.ratingKey); // old copy left behind by the upload
+    fromOurFile.find((p) => !before.has(p.ratingKey)) ??
+    fromOurFile.find((p) => p.ratingKey === entry.ratingKey) ??
+    fromOurFile[0] ??
+    fresh.find(titled) ??
+    (fresh.length === 1 ? fresh[0] : undefined) ??
+    all.find((p) => p.ratingKey === entry.ratingKey);
+  if (!mine) {
+    throw new Error(
+      `Plex made no playlist from ${entry.plexM3uPath}. Check that Plex can open that file ` +
+        `and has these tracks in its library (Plex has ${all.length} other audio playlists)`,
+    );
+  }
+  // Remove copies this plugin left behind: earlier imports of the same file, and the previous playlist.
+  const stale = new Set(fromOurFile.map((p) => p.ratingKey));
+  if (entry.ratingKey && all.some((p) => p.ratingKey === entry.ratingKey)) stale.add(entry.ratingKey);
+  stale.delete(mine.ratingKey);
+  for (const key of stale) await deletePlexPlaylist(c, key);
+  if (stale.size) console.log(LOG, `"${entry.title}": removed ${stale.size} older copy(ies) in Plex`);
+
+  if (mine.title !== entry.title) {
+    await plex(c, "PUT", `/playlists/${encodeURIComponent(mine.ratingKey)}?${query({ title: entry.title })}`);
   }
   entry.ratingKey = mine.ratingKey;
   return { done: mine.leafCount >= entry.expected, matched: mine.leafCount };

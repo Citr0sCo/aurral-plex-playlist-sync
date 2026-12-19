@@ -28,7 +28,7 @@ const t3 = track("Kult/Spokojnie/03 Do Ani.flac", "Do Ani", "Kult");
 const gone = { path: path.join(libraryFolder, "Flow", "gone.flac"), title: "Gone", artist: "Nobody" };
 
 // ---- fake Plex
-const plex = { mode: "inplace", playlists: new Map(), nextKey: 100, scans: [], uploads: [], token: "secret" };
+const plex = { mode: "inplace", naming: "file", playlists: new Map(), nextKey: 100, scans: [], uploads: [], token: "secret" };
 const fromPlex = (p) => path.join(root, ...p.replace(/^D:\\Library\\?/i, "").split("\\"));
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
@@ -55,7 +55,13 @@ const server = http.createServer((req, res) => {
   if (req.method === "GET" && url.pathname === "/playlists")
     return send(200, {
       MediaContainer: {
-        Metadata: [...plex.playlists.values()].map((p) => ({ ratingKey: p.key, title: p.title, leafCount: p.items, smart: p.smart ? 1 : 0 })),
+        Metadata: [...plex.playlists.values()].map((p) => ({
+          ratingKey: p.key,
+          guid: p.guid,
+          title: p.title,
+          leafCount: p.items,
+          smart: p.smart ? 1 : 0,
+        })),
       },
     });
   if (req.method === "POST" && url.pathname === "/playlists/upload") {
@@ -63,13 +69,19 @@ const server = http.createServer((req, res) => {
     plex.uploads.push({ sectionID: url.searchParams.get("sectionID"), path: m3u });
     const text = readFileSync(fromPlex(m3u), "utf8");
     const items = text.split(/\r?\n/).filter((l) => l && !l.startsWith("#")).filter((l) => existsSync(fromPlex(l))).length;
-    const title = path.win32.basename(m3u, ".m3u");
-    const existing = [...plex.playlists.values()].find((p) => p.title === title && !p.manual);
+    // Real Plex: guid ends with the file path; the title is not always the file name.
+    const guid = `com.plexapp.agents.none://${m3u}`;
+    const title = plex.naming === "file" ? path.win32.basename(m3u, ".m3u") : "Imported playlist";
+    const existing = [...plex.playlists.values()].find((p) => p.guid === guid);
     if (plex.mode === "inplace" && existing) existing.items = items;
-    else plex.playlists.set(String(plex.nextKey), { key: String(plex.nextKey++), title, items });
+    else plex.playlists.set(String(plex.nextKey), { key: String(plex.nextKey++), guid, title, items });
     return send(200);
   }
   const del = url.pathname.match(/^\/playlists\/(\w+)$/);
+  if (req.method === "PUT" && del && plex.playlists.has(del[1])) {
+    plex.playlists.get(del[1]).title = url.searchParams.get("title");
+    return send(200);
+  }
   if (req.method === "DELETE" && del) return send(plex.playlists.delete(del[1]) ? 200 : 404);
   send(404);
 });
@@ -114,9 +126,10 @@ await check("test rejects a bad token, a wrong prefix and a non-music library", 
   await assert.rejects(plugin.test({ settings: { ...settings, plexToken: "" }, libraryFolder }), /Plex token/);
 });
 
-for (const mode of ["inplace", "duplicate"]) {
-  await check(`full lifecycle when Plex re-uploads ${mode === "inplace" ? "in place" : "as a new playlist"}`, async () => {
+for (const [mode, naming] of [["inplace", "file"], ["duplicate", "file"], ["inplace", "generic"], ["duplicate", "generic"]]) {
+  await check(`full lifecycle: re-upload ${mode}, Plex names imports after the ${naming === "file" ? "file" : "M3U generically"}`, async () => {
     plex.mode = mode;
+    plex.naming = naming;
     plex.playlists.clear();
     plex.playlists.set("7", { key: "7", title: "Wieczór", items: 1, manual: true }); // hand-made, same name
     const df = dataFolder();
@@ -159,7 +172,7 @@ for (const mode of ["inplace", "duplicate"]) {
     assert.ok(!existsSync(m3uFile));
     assert.ok(existsSync(path.join(libraryFolder, "_plex", "Noc_ _best__.m3u")), "unsafe characters replaced");
     await plugin.scheduled(base);
-    assert.deepEqual(titles(), ["Noc_ _best__:3", "Wieczór:1"]);
+    assert.deepEqual(titles(), ["Noc: <best>?:3", "Wieczór:1"]);
 
     // Removed: deleted from Plex straight away, hand-made one survives.
     await plugin.events["playlist.removed"]({ ...base, event: "playlist.removed", playlist: { title: "Noc: <best>?" } });
@@ -168,8 +181,25 @@ for (const mode of ["inplace", "duplicate"]) {
   });
 }
 
+await check("copies left by an older version are cleaned up and the playlist gets its real title", async () => {
+  plex.mode = "duplicate";
+  plex.naming = "generic";
+  plex.playlists.clear();
+  const df = dataFolder();
+  const base = { settings, libraryFolder, dataFolder: df };
+  const guid = "com.plexapp.agents.none://D:\\Library\\Aurral\\_plex\\Discover Weekly.m3u";
+  plex.playlists.set("50", { key: "50", guid, title: "Imported playlist", items: 2 });
+  plex.playlists.set("51", { key: "51", guid, title: "Imported playlist", items: 2 });
+  plex.playlists.set("52", { key: "52", guid: "", title: "Imported playlist", items: 4, manual: true });
+  const playlist = { id: 77, name: "Discover Weekly", kind: "flow", tracks: [t1, t2] };
+  await plugin.events["playlist.changed"]({ ...base, playlist, title: "Discover Weekly" });
+  await plugin.scheduled(base);
+  assert.deepEqual(titles(), ["Discover Weekly:2", "Imported playlist:4"]);
+});
+
 await check("tracks Plex has not indexed yet are retried on the next run", async () => {
   plex.mode = "inplace";
+  plex.naming = "file";
   plex.playlists.clear();
   const df = dataFolder();
   const base = { settings, libraryFolder, dataFolder: df };

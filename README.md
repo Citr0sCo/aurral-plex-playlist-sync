@@ -56,8 +56,8 @@ Once the plugin works, turn **off** Aurral's own **Send playlists** (Settings �
 ## Things to know
 
 - **Timing.** Changes reach Plex on the next 15-minute run, or right away with **Send to Plex now**.
-- **Playlist names.** Plex names an imported playlist after its file, so characters Windows does not allow in file names (`< > : " / \ | ? *`) become `_`. Renaming a playlist in Aurral replaces it in Plex.
-- **Re-imports replace the playlist.** Plex may create a new playlist instead of updating the old one. When it does, the plugin deletes the old one, so a poster or description you set in Plex on a synced playlist does not survive a change.
+- **Playlist names.** The plugin gives each Plex playlist its Aurral name. Only the M3U file name has characters Windows does not allow (`< > : " / \ | ? *`) replaced by `_`. Renaming a playlist in Aurral replaces it in Plex.
+- **Re-imports.** Plex updates a playlist imported from the same file in place. If it ever makes a new one instead, the plugin deletes the older copies, so a poster or description you set in Plex on a synced playlist may not survive a change.
 - **Paths must match exactly** what Plex has for the library, apart from letter case on Windows. If Plex has the library as a network path (`\\nas\music`) but you enter a drive letter (`M:\`), Plex will not match the tracks. Use the form shown in Plex → Manage Library → Edit → Add folders.
 - **Logs** appear in the Aurral log as `plugin:plex-playlist-sync`. The plugin's state is in its data folder as `state.json`, including the last error for each playlist.
 - If Plex is unreachable, the scheduled run logs it and tries again later; it does not count as a plugin failure.
